@@ -1,7 +1,7 @@
 <?php
 /**
  * Issues a short-lived signed challenge for the lead form.
- * Browsers fetch this before submit; raw bots that skip it are rejected.
+ * Includes captcha image URL + proof-of-work seed.
  */
 header('Content-Type: application/json; charset=utf-8');
 header('X-Content-Type-Options: nosniff');
@@ -25,8 +25,6 @@ if ($_SERVER['REQUEST_METHOD'] !== 'GET') {
 require_once __DIR__ . '/lead-protect.php';
 
 $originErr = romart_lead_check_origin();
-// Allow same-site GET without Origin (normal navigation / fetch).
-// If Origin is present and wrong, reject.
 if ($originErr === 'origin' && !empty($_SERVER['HTTP_ORIGIN'])) {
     http_response_code(403);
     echo json_encode(['ok' => false, 'error' => 'origin']);
@@ -39,4 +37,7 @@ echo json_encode([
     'token' => $challenge['token'],
     'ts' => $challenge['ts'],
     'min_wait' => $challenge['min_wait'],
+    'pow_seed' => $challenge['pow_seed'],
+    'pow_difficulty' => $challenge['pow_difficulty'],
+    'captcha_url' => $challenge['captcha_url'],
 ], JSON_UNESCAPED_UNICODE);

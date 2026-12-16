@@ -238,6 +238,9 @@
         btn.textContent = btn.getAttribute("data-label");
       }
     }
+    leadChallenge.token = "";
+    leadChallenge.ts = 0;
+    bindLeadCaptcha(form, true);
   }
 
   function openModal(mode) {
@@ -413,7 +416,59 @@
   /* Forms → server mail endpoint (no mailto / Outlook) */
   var LEAD_ENDPOINT = "/uploads/send-lead.php";
   var LEAD_CHALLENGE = "/uploads/lead-challenge.php";
-  var leadChallenge = { token: "", ts: 0, minWait: 3, loading: null };
+  var leadChallenge = {
+    token: "",
+    ts: 0,
+    minWait: 4,
+    fetchedAt: 0,
+    powSeed: "",
+    powDifficulty: 3,
+    captchaUrl: "",
+    loading: null,
+  };
+
+  function sha256Hex(message) {
+    var data = new TextEncoder().encode(message);
+    return crypto.subtle.digest("SHA-256", data).then(function (buf) {
+      var bytes = new Uint8Array(buf);
+      var hex = "";
+      for (var i = 0; i < bytes.length; i++) {
+        var h = bytes[i].toString(16);
+        hex += h.length === 1 ? "0" + h : h;
+      }
+      return hex;
+    });
+  }
+
+  function solveLeadPow(seed, difficulty) {
+    var prefix = "";
+    var d = Math.max(1, Math.min(6, Number(difficulty) || 4));
+    for (var i = 0; i < d; i++) prefix += "0";
+    var n = 0;
+    function step() {
+      var batchEnd = n + 250;
+      var chain = Promise.resolve(null);
+      for (; n < batchEnd; n++) {
+        (function (candidate) {
+          chain = chain.then(function (found) {
+            if (found !== null) return found;
+            return sha256Hex(seed + "." + candidate).then(function (hex) {
+              return hex.indexOf(prefix) === 0 ? String(candidate) : null;
+            });
+          });
+        })(n);
+      }
+      return chain.then(function (found) {
+        if (found !== null) return found;
+        return new Promise(function (resolve) {
+          window.setTimeout(function () {
+            resolve(step());
+          }, 0);
+        });
+      });
+    }
+    return step();
+  }
 
   function fetchLeadChallenge(force) {
     if (!force && leadChallenge.token && Date.now() / 1000 - leadChallenge.ts < 1200) {
@@ -428,12 +483,17 @@
     })
       .then(function (res) {
         return res.json().then(function (json) {
-          if (!res.ok || !json || !json.ok || !json.token) {
+          if (!res.ok || !json || !json.ok || !json.token || !json.captcha_url) {
             throw new Error("challenge-failed");
           }
           leadChallenge.token = String(json.token);
           leadChallenge.ts = Number(json.ts) || Math.floor(Date.now() / 1000);
-          leadChallenge.minWait = Number(json.min_wait) || 3;
+          leadChallenge.minWait = Number(json.min_wait) || 4;
+          // Wait from local fetch time — do not compare client/server clocks
+          leadChallenge.fetchedAt = Date.now();
+          leadChallenge.powSeed = String(json.pow_seed || "");
+          leadChallenge.powDifficulty = Number(json.pow_difficulty) || 3;
+          leadChallenge.captchaUrl = String(json.captcha_url);
           return leadChallenge;
         });
       })
@@ -444,14 +504,81 @@
   }
 
   function waitForChallengeReady(ch) {
-    var ageMs = Date.now() - ch.ts * 1000;
-    var need = Math.max(0, ch.minWait * 1000 - ageMs);
+    var fetchedAt = ch.fetchedAt || Date.now();
+    var ageMs = Date.now() - fetchedAt;
+    // Extra 500ms buffer against network/server lag
+    var need = Math.max(0, ch.minWait * 1000 + 500 - ageMs);
     if (need <= 0) return Promise.resolve(ch);
     return new Promise(function (resolve) {
       window.setTimeout(function () {
         resolve(ch);
       }, need);
     });
+  }
+
+  function ensureLeadCaptchaStyles() {
+    if (qs("[data-lead-captcha-style]")) return;
+    var style = document.createElement("style");
+    style.setAttribute("data-lead-captcha-style", "1");
+    style.textContent =
+      ".form-captcha{display:grid;gap:10px;margin:0}" +
+      ".form-captcha__row{display:flex;align-items:center;gap:10px}" +
+      ".form-captcha__row img{display:block;width:150px;height:48px;border-radius:8px;background:#f5f6f8;border:1px solid rgba(42,110,160,.25)}" +
+      ".form-captcha__refresh{border:1px solid rgba(42,110,160,.35);background:#fff;color:#2a6ea0;border-radius:8px;width:40px;height:40px;font-size:18px;line-height:1;cursor:pointer}" +
+      ".form-captcha__label input{width:100%;text-transform:uppercase;letter-spacing:.08em}" +
+      ".form--cta .form-captcha__refresh{background:rgba(255,255,255,.92)}" +
+      ".form--cta .form-captcha__row img{border-color:rgba(255,255,255,.45)}";
+    document.head.appendChild(style);
+  }
+
+  function ensureLeadCaptchaUi(form) {
+    ensureLeadCaptchaStyles();
+    if (qs("[data-lead-captcha]", form)) return qs("[data-lead-captcha]", form);
+    var wrap = document.createElement("div");
+    wrap.setAttribute("data-lead-captcha", "1");
+    wrap.className = "form-captcha";
+    wrap.innerHTML =
+      '<div class="form-captcha__row">' +
+      '<img data-lead-captcha-img alt="Код проверки" width="150" height="48" decoding="async">' +
+      '<button type="button" class="form-captcha__refresh" data-lead-captcha-refresh aria-label="Обновить код">↻</button>' +
+      "</div>" +
+      '<label class="form-captcha__label">' +
+      '<span class="visually-hidden">Код с картинки</span>' +
+      '<input type="text" name="lead_captcha" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="8" placeholder="Код с картинки" required>' +
+      "</label>";
+    var consent = qs(".form-consent", form);
+    var btn = qs('button[type="submit"]', form);
+    if (consent && consent.parentNode) {
+      consent.parentNode.insertBefore(wrap, consent);
+    } else if (btn && btn.parentNode) {
+      btn.parentNode.insertBefore(wrap, btn);
+    } else {
+      form.appendChild(wrap);
+    }
+    var refreshBtn = qs("[data-lead-captcha-refresh]", wrap);
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", function () {
+        leadChallenge.token = "";
+        leadChallenge.ts = 0;
+        bindLeadCaptcha(form, true);
+      });
+    }
+    return wrap;
+  }
+
+  function bindLeadCaptcha(form, force) {
+    ensureLeadCaptchaUi(form);
+    return fetchLeadChallenge(!!force)
+      .then(function (ch) {
+        var img = qs("[data-lead-captcha-img]", form);
+        if (img && ch.captchaUrl) {
+          img.src = ch.captchaUrl + "&r=" + Date.now();
+        }
+        return ch;
+      })
+      .catch(function () {
+        return null;
+      });
   }
 
   function setRussianValidity(input) {
@@ -488,14 +615,16 @@
       form.appendChild(hp);
     }
 
+    ensureLeadCaptchaUi(form);
     // Prefetch anti-bot challenge when user starts filling the form
     form.addEventListener(
       "focusin",
       function () {
-        fetchLeadChallenge(false).catch(function () {});
+        bindLeadCaptcha(form, false);
       },
       true
     );
+    bindLeadCaptcha(form, false);
 
     var btn = qs('button[type="submit"]', form);
     if (btn && !btn.getAttribute("data-label")) {
@@ -508,6 +637,7 @@
       var name = (data.get("name") || "").toString().trim();
       var email = (data.get("email") || "").toString().trim();
       var phone = (data.get("phone") || "").toString().trim();
+      var captcha = (data.get("lead_captcha") || "").toString().trim();
       var consentInput = qs('input[name="pd_consent"]', form);
       var emailInput = qs('input[name="email"]', form);
       var needEmail = emailInput && emailInput.required;
@@ -517,6 +647,12 @@
       }
       if (needEmail && !email) {
         alert("Пожалуйста, укажите телефон и email.");
+        return;
+      }
+      if (!captcha) {
+        alert("Пожалуйста, введите код с картинки.");
+        var captchaInput = qs('input[name="lead_captcha"]', form);
+        if (captchaInput) captchaInput.focus();
         return;
       }
       if (consentInput && !consentInput.checked) {
@@ -551,16 +687,28 @@
         }, 28000);
       }
 
-      fetchLeadChallenge(false)
-        .then(waitForChallengeReady)
+      bindLeadCaptcha(form, false)
         .then(function (ch) {
-          data.set("lead_token", ch.token);
-          return fetch(LEAD_ENDPOINT, {
-            method: "POST",
-            body: data,
-            headers: { Accept: "application/json" },
-            credentials: "same-origin",
-            signal: controller ? controller.signal : undefined,
+          if (!ch || !ch.token) throw new Error("challenge-failed");
+          return waitForChallengeReady(ch).then(function () {
+            return ch;
+          });
+        })
+        .then(function (ch) {
+          if (!window.crypto || !window.crypto.subtle) {
+            throw new Error("pow-unsupported");
+          }
+          return solveLeadPow(ch.powSeed, ch.powDifficulty).then(function (pow) {
+            data.set("lead_token", ch.token);
+            data.set("lead_captcha", captcha);
+            data.set("lead_pow", pow);
+            return fetch(LEAD_ENDPOINT, {
+              method: "POST",
+              body: data,
+              headers: { Accept: "application/json" },
+              credentials: "same-origin",
+              signal: controller ? controller.signal : undefined,
+            });
           });
         })
         .then(function (res) {
@@ -574,8 +722,12 @@
           );
         })
         .then(function (result) {
-          if (!result.ok) throw new Error("send-failed");
-          // Refresh challenge so a second submit needs a new token
+          if (!result.ok) {
+            var errCode = result.json && result.json.error ? String(result.json.error) : "";
+            if (errCode === "captcha") throw new Error("captcha-failed");
+            if (errCode === "rate_limit") throw new Error("rate-limit");
+            throw new Error("send-failed");
+          }
           leadChallenge.token = "";
           leadChallenge.ts = 0;
           form.classList.add("is-success");
@@ -590,18 +742,28 @@
           }, 3500);
         })
         .catch(function (err) {
-          var aborted =
+          var msg =
+            "Не удалось отправить заявку. Позвоните +7 (499) 721-00-00 или напишите на " +
+            CONTACT_EMAIL;
+          if (err && err.message === "captcha-failed") {
+            msg = "Неверный код с картинки. Обновите код и попробуйте ещё раз.";
+            leadChallenge.token = "";
+            leadChallenge.ts = 0;
+            bindLeadCaptcha(form, true);
+          } else if (err && err.message === "rate-limit") {
+            msg =
+              "Слишком много заявок с вашего адреса. Попробуйте позже или позвоните +7 (499) 721-00-00.";
+          } else if (
             err &&
             (err.name === "AbortError" ||
               (typeof err.message === "string" &&
-                err.message.toLowerCase().indexOf("abort") !== -1));
-          alert(
-            aborted
-              ? "Связь медленная. Заявка могла уйти — мы проверим. Если в течение минуты не перезвоним: +7 (499) 721-00-00 или " +
-                  CONTACT_EMAIL
-              : "Не удалось отправить заявку. Позвоните +7 (499) 721-00-00 или напишите на " +
-                  CONTACT_EMAIL
-          );
+                err.message.toLowerCase().indexOf("abort") !== -1))
+          ) {
+            msg =
+              "Связь медленная. Заявка могла уйти — мы проверим. Если в течение минуты не перезвоним: +7 (499) 721-00-00 или " +
+              CONTACT_EMAIL;
+          }
+          alert(msg);
         })
         .finally(function () {
           if (timeoutId) window.clearTimeout(timeoutId);

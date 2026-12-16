@@ -14,7 +14,7 @@ header('Content-Type: application/json; charset=utf-8');
 header('X-Content-Type-Options: nosniff');
 header('Cache-Control: no-store');
 
-require_once (is_readable(__DIR__ . '/../uploads/lead-protect.php') ? __DIR__ . '/../uploads/lead-protect.php' : __DIR__ . '/lead-protect.php');
+require_once __DIR__ . '/lead-protect.php';
 
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     http_response_code(405);
@@ -42,7 +42,11 @@ if ($ua === '' || strlen($ua) < 10) {
     exit;
 }
 
-$challengeErr = romart_lead_verify_challenge((string) ($_POST['lead_token'] ?? ''));
+list($challengeErr, $challengeNonce) = romart_lead_check_challenge(
+    (string) ($_POST['lead_token'] ?? ''),
+    (string) ($_POST['lead_captcha'] ?? ''),
+    (string) ($_POST['lead_pow'] ?? '')
+);
 if ($challengeErr !== null) {
     http_response_code(403);
     echo json_encode(['ok' => false, 'error' => $challengeErr]);
@@ -57,6 +61,20 @@ if ($rateErr !== null) {
     exit;
 }
 
+$globalErr = romart_lead_check_global_rate_limit();
+if ($globalErr !== null) {
+    http_response_code(429);
+    echo json_encode(['ok' => false, 'error' => $globalErr]);
+    exit;
+}
+
+// Consume only after rate limits pass so a 429 does not burn the captcha
+if (!romart_lead_consume_challenge($challengeNonce)) {
+    http_response_code(403);
+    echo json_encode(['ok' => false, 'error' => 'challenge_used']);
+    exit;
+}
+
 $name = trim((string) ($_POST['name'] ?? ''));
 $phone = trim((string) ($_POST['phone'] ?? ''));
 $email = trim((string) ($_POST['email'] ?? ''));
@@ -66,6 +84,13 @@ $pdConsentAt = trim((string) ($_POST['pd_consent_at'] ?? ''));
 if ($name === '' || $phone === '') {
     http_response_code(400);
     echo json_encode(['ok' => false, 'error' => 'required']);
+    exit;
+}
+
+$spamErr = romart_lead_check_spam_content($name, $phone, $email);
+if ($spamErr !== null) {
+    http_response_code(400);
+    echo json_encode(['ok' => false, 'error' => $spamErr]);
     exit;
 }
 
