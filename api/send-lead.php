@@ -14,14 +14,46 @@ header('Content-Type: application/json; charset=utf-8');
 header('X-Content-Type-Options: nosniff');
 header('Cache-Control: no-store');
 
+require_once (is_readable(__DIR__ . '/../uploads/lead-protect.php') ? __DIR__ . '/../uploads/lead-protect.php' : __DIR__ . '/lead-protect.php');
+
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
     http_response_code(405);
     echo json_encode(['ok' => false, 'error' => 'method']);
     exit;
 }
 
+// Honeypot: pretend success so bots do not retry
 if (!empty($_POST['romart_hp']) || !empty($_POST['website'])) {
     echo json_encode(['ok' => true, 'skipped' => true]);
+    exit;
+}
+
+$originErr = romart_lead_check_origin();
+if ($originErr !== null) {
+    http_response_code(403);
+    echo json_encode(['ok' => false, 'error' => $originErr]);
+    exit;
+}
+
+$ua = trim((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''));
+if ($ua === '' || strlen($ua) < 10) {
+    http_response_code(403);
+    echo json_encode(['ok' => false, 'error' => 'ua']);
+    exit;
+}
+
+$challengeErr = romart_lead_verify_challenge((string) ($_POST['lead_token'] ?? ''));
+if ($challengeErr !== null) {
+    http_response_code(403);
+    echo json_encode(['ok' => false, 'error' => $challengeErr]);
+    exit;
+}
+
+$ip = romart_lead_client_ip();
+$rateErr = romart_lead_check_rate_limit($ip);
+if ($rateErr !== null) {
+    http_response_code(429);
+    echo json_encode(['ok' => false, 'error' => $rateErr]);
     exit;
 }
 
@@ -71,7 +103,6 @@ foreach ([$name, $phone, $email] as $value) {
 }
 
 $now = date('c');
-$ip = (string) ($_SERVER['REMOTE_ADDR'] ?? '');
 $id = bin2hex(random_bytes(8));
 
 $record = [
@@ -83,7 +114,8 @@ $record = [
     'pd_consent' => true,
     'pd_consent_at' => $pdConsentAt,
     'ip' => $ip,
-    'ua' => substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 240),
+    'ua' => substr($ua, 0, 240),
+    'protected' => true,
 ];
 
 $logCandidates = [

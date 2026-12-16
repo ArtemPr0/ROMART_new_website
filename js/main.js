@@ -412,6 +412,47 @@
 
   /* Forms → server mail endpoint (no mailto / Outlook) */
   var LEAD_ENDPOINT = "/uploads/send-lead.php";
+  var LEAD_CHALLENGE = "/uploads/lead-challenge.php";
+  var leadChallenge = { token: "", ts: 0, minWait: 3, loading: null };
+
+  function fetchLeadChallenge(force) {
+    if (!force && leadChallenge.token && Date.now() / 1000 - leadChallenge.ts < 1200) {
+      return Promise.resolve(leadChallenge);
+    }
+    if (leadChallenge.loading) return leadChallenge.loading;
+    leadChallenge.loading = fetch(LEAD_CHALLENGE, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      credentials: "same-origin",
+      cache: "no-store",
+    })
+      .then(function (res) {
+        return res.json().then(function (json) {
+          if (!res.ok || !json || !json.ok || !json.token) {
+            throw new Error("challenge-failed");
+          }
+          leadChallenge.token = String(json.token);
+          leadChallenge.ts = Number(json.ts) || Math.floor(Date.now() / 1000);
+          leadChallenge.minWait = Number(json.min_wait) || 3;
+          return leadChallenge;
+        });
+      })
+      .finally(function () {
+        leadChallenge.loading = null;
+      });
+    return leadChallenge.loading;
+  }
+
+  function waitForChallengeReady(ch) {
+    var ageMs = Date.now() - ch.ts * 1000;
+    var need = Math.max(0, ch.minWait * 1000 - ageMs);
+    if (need <= 0) return Promise.resolve(ch);
+    return new Promise(function (resolve) {
+      window.setTimeout(function () {
+        resolve(ch);
+      }, need);
+    });
+  }
 
   function setRussianValidity(input) {
     function refreshMessage() {
@@ -446,6 +487,15 @@
         "position:absolute;left:-9999px;height:0;width:0;opacity:0;pointer-events:none;";
       form.appendChild(hp);
     }
+
+    // Prefetch anti-bot challenge when user starts filling the form
+    form.addEventListener(
+      "focusin",
+      function () {
+        fetchLeadChallenge(false).catch(function () {});
+      },
+      true
+    );
 
     var btn = qs('button[type="submit"]', form);
     if (btn && !btn.getAttribute("data-label")) {
@@ -501,24 +551,33 @@
         }, 28000);
       }
 
-      fetch(LEAD_ENDPOINT, {
-        method: "POST",
-        body: data,
-        headers: { Accept: "application/json" },
-        signal: controller ? controller.signal : undefined,
-      })
+      fetchLeadChallenge(false)
+        .then(waitForChallengeReady)
+        .then(function (ch) {
+          data.set("lead_token", ch.token);
+          return fetch(LEAD_ENDPOINT, {
+            method: "POST",
+            body: data,
+            headers: { Accept: "application/json" },
+            credentials: "same-origin",
+            signal: controller ? controller.signal : undefined,
+          });
+        })
         .then(function (res) {
           return res.json().then(
             function (json) {
-              return { ok: res.ok && json && json.ok, json: json };
+              return { ok: res.ok && json && json.ok, json: json, status: res.status };
             },
             function () {
-              return { ok: false, json: null };
+              return { ok: false, json: null, status: 0 };
             }
           );
         })
         .then(function (result) {
           if (!result.ok) throw new Error("send-failed");
+          // Refresh challenge so a second submit needs a new token
+          leadChallenge.token = "";
+          leadChallenge.ts = 0;
           form.classList.add("is-success");
           form.scrollIntoView({ block: "nearest", behavior: "smooth" });
           window.setTimeout(function () {

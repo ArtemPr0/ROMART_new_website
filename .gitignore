@@ -4,3 +4,6 @@ _design-ref/
 
 uploads/leads.jsonl
 uploads/mail-config.php
+
+uploads/lead-secret.php
+uploads/lead-rate/

@@ -1,13 +1,19 @@
 # Deny public access to lead logs and mail secrets
-<FilesMatch "^(leads\.jsonl|mail-config\.php)$">
+<FilesMatch "^(leads\.jsonl|mail-config\.php|lead-secret\.php|lead-protect\.php)$">
   Require all denied
 </FilesMatch>
 # Apache 2.2 fallback
 <IfModule !mod_authz_core.c>
-  <FilesMatch "^(leads\.jsonl|mail-config\.php)$">
+  <FilesMatch "^(leads\.jsonl|mail-config\.php|lead-secret\.php|lead-protect\.php)$">
     Order allow,deny
     Deny from all
   </FilesMatch>
+</IfModule>
+
+# Rate-limit state must not be web-readable
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteRule ^lead-rate/ - [F,L]
 </IfModule>
 
 # Remove diagnostic probes if still present
